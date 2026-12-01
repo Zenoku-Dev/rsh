@@ -20,6 +20,18 @@ rsh net resolve pc     # резолв имени узла в адрес
 
 Учётка и токены живут в `~/.rsh/` (`rsh id`, `config.json`, `hosts`). Лого и бренд-ассеты — в [rival-afk/zenoku-design](https://github.com/Zenoku-Dev/zenoku-design).
 
+## Авторизация
+
+Ключ из `~/.rsh/id` должен быть привязан к аккаунту на `auth.rival-afk.com`, иначе команды падают с `auth failed (401): unknown key`.
+
+```sh
+rsh keygen      # создать ~/.rsh/id и ~/.rsh/id.pub (если ещё нет)
+rsh login       # войти в существующий аккаунт и привязать ключ
+rsh register    # создать аккаунт (нужно одобрение админа)
+```
+
+После входа проверь доступ: `rsh phone hostname` (или `rsh vps hostname`).
+
 ## Сборка
 
 ```sh
