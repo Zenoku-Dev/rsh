@@ -23,7 +23,17 @@ try {
     Write-Host "rsh: скачиваю $asset ($tag)…"
     Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
 
-    $banner = (& $tmp -h 2>$null | Select-Object -First 1)
+    # rsh печатает usage в stderr. В Windows PowerShell 5.1 stderr нативного
+    # процесса превращается в ErrorRecord и роняет установку при
+    # $ErrorActionPreference='Stop' — снимаем Stop только на этом вызове.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $bannerRaw = (& $tmp -h 2>&1 | Out-String)
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $banner = (($bannerRaw -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -First 1).Trim()
     if (-not $banner -or -not $banner.StartsWith('rsh')) {
         throw "rsh: подкачанный бинарь не запускается. Старый файл не тронут."
     }
