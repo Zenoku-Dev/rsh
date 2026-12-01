@@ -363,16 +363,30 @@ func doAuth(baseURL string, k authKey, totp, recovery string) (*authResp, error)
 	return &ar, nil
 }
 
-// statusf prints user-facing progress lines to stderr, so command stdout
-// stays machine-readable. Suppressed with RSH_QUIET=1 or while quiet probes
-// (pc sshd polling) are running.
+// statusQuiet suppresses logs while quiet probes (pc sshd polling) are running.
 var statusQuiet bool
 
-func statusf(format string, args ...interface{}) {
-	if statusQuiet {
+// verbose controls tagged service logs ([GET], [AUTH], [SSH], ...).
+// They are hidden by default; enable with -v/--verbose, RSH_VERBOSE=1 or RSH_DUMP=1.
+var verbose bool
+
+func init() {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("RSH_VERBOSE")))
+	verbose = v == "1" || v == "true" || v == "yes" || os.Getenv("RSH_DUMP") == "1"
+}
+
+// logf prints a tagged diagnostic line to stderr only in verbose mode,
+// keeping command stdout machine-readable.
+func logf(tag, format string, args ...interface{}) {
+	if !verbose || statusQuiet {
 		return
 	}
-	fmt.Fprintf(os.Stderr, "rsh: "+format+"\n", args...)
+	fmt.Fprintf(os.Stderr, "[%s] %s\n", tag, fmt.Sprintf(format, args...))
+}
+
+// statusf kept as a generic fallback tag for callers without a specific one.
+func statusf(format string, args ...interface{}) {
+	logf("RSH", format, args...)
 }
 
 func authenticate() (*authResp, error) {
@@ -383,12 +397,12 @@ func authenticate() (*authResp, error) {
 	base := authURL()
 	var lastErr error
 	for _, k := range keys {
-		statusf("GET %s…", base)
+		logf("GET", "%s…", base)
 		ar, err := doAuth(base, k, "", "")
 		if err == nil {
 			if ar.Need2FA {
 				totp, rec := prompt2FA()
-				statusf("2FA verify…")
+				logf("AUTH", "2FA verify…")
 				ar, err = doAuth(base, k, totp, rec)
 				if err != nil {
 					lastErr = err
@@ -400,9 +414,9 @@ func authenticate() (*authResp, error) {
 				}
 			}
 			if ar.TwoFAWarning != "" {
-				fmt.Fprintf(os.Stderr, "rsh: ВНИМАНИЕ: %s\n", ar.TwoFAWarning)
+				fmt.Fprintf(os.Stderr, "[WARN] %s\n", ar.TwoFAWarning)
 			}
-			statusf("auth ok (role %s, hosts: %s)", ar.Role, strings.Join(ar.Hosts, ", "))
+			logf("AUTH", "auth ok (role %s, hosts: %s)", ar.Role, strings.Join(ar.Hosts, ", "))
 			return ar, nil
 		}
 		lastErr = err
@@ -975,7 +989,7 @@ func cmdTransfer(base, mode string, args []string) {
 			return "", "", err
 		}
 		if os.Getenv("RSH_DUMP") == "1" {
-			fmt.Fprintln(os.Stderr, "ssh "+strings.Join(argv, " "))
+			logf("SSH", "ssh %s", strings.Join(argv, " "))
 		}
 		var obuf, ebuf bytes.Buffer
 		cmd := exec.Command(bin, argv[1:]...)
@@ -1003,7 +1017,7 @@ func cmdTransfer(base, mode string, args []string) {
 			_, eout, rerr := doRun(cmd, bytes.NewReader(data), nil)
 			if rerr != nil {
 				lastErr = fmt.Errorf("%v: %s", rerr, eout)
-				fmt.Fprintf(os.Stderr, "push (попытка %d): %v\n", attempt, lastErr)
+				logf("PUSH", "попытка %d: %v", attempt, lastErr)
 				time.Sleep(time.Second)
 				continue
 			}
@@ -1013,7 +1027,7 @@ func cmdTransfer(base, mode string, args []string) {
 				return
 			}
 			lastErr = fmt.Errorf("sha256 не совпал (таргет отдал %q)", strings.TrimSpace(verifyOut))
-			fmt.Fprintf(os.Stderr, "push (попытка %d): %v — ретрай\n", attempt, lastErr)
+			logf("PUSH", "попытка %d: %v — ретрай", attempt, lastErr)
 			time.Sleep(time.Second)
 		}
 		fmt.Fprintf(os.Stderr, "push не удался: %v\n", lastErr)
@@ -1104,7 +1118,7 @@ func connect(base, target string, remoteCmd string) {
 		fmt.Fprintf(os.Stderr, "parse: %v\n", err)
 		os.Exit(1)
 	}
-	statusf("ключ получен, устанавливаю соединение с %s…", host)
+	logf("SSH", "ключ получен, устанавливаю соединение с %s…", host)
 
 	targetKeyFile, err := ensureKeyFile(host, sk.PrivateKey)
 	if err != nil {
@@ -1153,7 +1167,7 @@ func connect(base, target string, remoteCmd string) {
 	}
 
 	if os.Getenv("RSH_DUMP") == "1" {
-		fmt.Fprintln(os.Stderr, "ssh "+strings.Join(sshArgs, " "))
+		logf("SSH", "ssh %s", strings.Join(sshArgs, " "))
 		return
 	}
 
@@ -1203,7 +1217,7 @@ func sshArgvAuthed(ar *authResp, base, target, remoteCmd string, extraOpts ...st
 	if code != 200 {
 		return "", nil, fmt.Errorf("sshkey failed (%d): %s", code, strings.TrimSpace(string(b)))
 	}
-	statusf("ключ получен, устанавливаю соединение с %s…", host)
+	logf("SSH", "ключ получен, устанавливаю соединение с %s…", host)
 	var sk sshKeyResp
 	if err := json.Unmarshal(b, &sk); err != nil {
 		return "", nil, fmt.Errorf("parse: %v", err)
@@ -1366,7 +1380,7 @@ func wakeAndProvision(ar *authResp, base, remoteCmd string) (string, []string, e
 	}
 	bin, argv, err := attempt()
 	if err == nil {
-		statusf("ПК в сети, устанавливаю соединение…")
+		logf("PC", "ПК в сети, устанавливаю соединение…")
 		return bin, argv, nil
 	}
 	s := err.Error()
@@ -1381,7 +1395,7 @@ func wakeAndProvision(ar *authResp, base, remoteCmd string) (string, []string, e
 	if mac == "" {
 		return "", nil, fmt.Errorf("no WoL MAC configured for 'pc' (see ~/.rsh/config.json \"wol\":{\"pc\":\"...\"}, and enable WoL in the BIOS/UEFI)")
 	}
-	statusf("ПК офлайн (%v) — будим (WoL %s)…", err, mac)
+	logf("PC", "ПК офлайн (%v) — будим (WoL %s)…", err, mac)
 	start := time.Now()
 	if err := wakePackets(mac, 9); err != nil {
 		return "", nil, err
@@ -1389,13 +1403,13 @@ func wakeAndProvision(ar *authResp, base, remoteCmd string) (string, []string, e
 	deadline := time.Now().Add(pcWakeTimeout())
 	for attemptN := 1; ; attemptN++ {
 		if bin, argv, err = attempt(); err == nil {
-			statusf("ПК проснулся за %v, устанавливаю соединение…", time.Since(start).Round(time.Second))
+			logf("PC", "ПК проснулся за %v, устанавливаю соединение…", time.Since(start).Round(time.Second))
 			return bin, argv, nil
 		}
 		if time.Now().After(deadline) {
 			return "", nil, fmt.Errorf("pc did not come up within %v (is Wake-on-LAN enabled in the BIOS/UEFI and the NIC?)", pcWakeTimeout())
 		}
-		statusf("жду, пока ПК поднимет sshd (попытка %d)…", attemptN)
+		logf("PC", "жду, пока ПК поднимет sshd (попытка %d)…", attemptN)
 		time.Sleep(5 * time.Second)
 	}
 }
@@ -1463,7 +1477,7 @@ const (
 func wakePackets(mac string, port int) error {
 	cfg := loadRshConfig()
 	if os.Getenv("RSH_WOL_RELAYED") != "1" && cfg.WoLFrom != "" && cfg.Self != cfg.WoLFrom && cfg.Self != "" {
-		statusf("WoL через реле (%s)…", cfg.WoLFrom)
+		logf("WOL", "WoL через реле (%s)…", cfg.WoLFrom)
 		inner := fmt.Sprintf("PATH=$HOME/.local/bin:$PATH; RSH_WOL_RELAYED=1 rsh wol %s --port %d", mac, port)
 		if _, err := rshSelfExec(60*time.Second, cfg.WoLFrom, inner); err == nil {
 			return nil
@@ -1931,6 +1945,7 @@ usage:
   rsh register                создать аккаунт (ждёт одобрения админом)
   rsh admin <add|list|rm>     управление ключами (нужны права)
   rsh net <ip|serve|discover|announce|find|resolve>   LAN/peer discovery
+  -v, --verbose               показать служебные логи ([GET], [AUTH], [SSH], ...)
 
 auth endpoint: %s (override: RSH_AUTH_URL или ~/.rsh/config.json auth_url)
 `, authURL())
@@ -2274,7 +2289,7 @@ func cmdKeysync(base string, args []string) {
 		for _, pr := range out.Peers {
 			p, err := keysyncDecrypt(sec, pr.Blob)
 			if err != nil {
-				statusf("peer %s: не расшифровал (%v)", pr.Host, err)
+				logf("KEYSYNC", "peer %s: не расшифровал (%v)", pr.Host, err)
 				continue
 			}
 			n, err := keysyncApply(p.Pubs)
@@ -2283,7 +2298,7 @@ func cmdKeysync(base string, args []string) {
 				continue
 			}
 			if n > 0 {
-				statusf("keysync: +%d ключей из блоба %s", n, pr.Host)
+				logf("KEYSYNC", "+%d ключей из блоба %s", n, pr.Host)
 			}
 			total += n
 		}
@@ -2535,6 +2550,17 @@ func main() {
 	pcAkFix()
 	base := authURL()
 	args := os.Args[1:]
+	// -v/--verbose включает служебные логи ([GET], [AUTH], ...), которые
+	// по умолчанию скрыты. Флаг убирается из argv, чтобы не мешать командам.
+	filtered := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "-v" || a == "--verbose" {
+			verbose = true
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	args = filtered
 	if h := detectAgentHarness(); h != "" {
 		if len(args) == 0 || (args[0] != "mcp" && args[0] != "-h" && args[0] != "--help" && args[0] != "help") {
 			printAgentHint(h)
@@ -2704,8 +2730,45 @@ func parentCommChain() []string {
 	return names
 }
 
+// mcpConfigured reports whether a known agent config already registers rsh
+// as an MCP server, so the "enable MCP" hint would be noise.
+func mcpConfigured() bool {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return false
+	}
+	paths := []string{
+		filepath.Join(home, ".config", "opencode", "opencode.json"),
+		filepath.Join(home, ".config", "opencode", "opencode.jsonc"),
+		filepath.Join(home, ".opencode", "opencode.json"),
+		filepath.Join(home, ".claude.json"),
+		filepath.Join(home, ".claude", "settings.json"),
+		filepath.Join(home, ".codex", "config.toml"),
+	}
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		s := strings.ToLower(string(b))
+		if strings.Contains(s, `"rsh"`) && strings.Contains(s, `"mcp"`) {
+			return true
+		}
+	}
+	return false
+}
+
 func detectAgentHarness() string {
 	if os.Getenv("RSH_MCP_HINT") == "0" {
+		return ""
+	}
+	// интерактивный терминал (PowerShell, bash, Termux) — это человек, а не
+	// агент: env-переменные харнесса часто наследуются дочерними табами.
+	if isTerminal(os.Stdin.Fd()) {
+		return ""
+	}
+	// если rsh уже подключён как MCP-сервер — подсказка не нужна
+	if mcpConfigured() {
 		return ""
 	}
 	// маркер подавления: если файл существует — подсказку не печатаем
