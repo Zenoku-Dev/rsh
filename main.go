@@ -2309,11 +2309,46 @@ func cmdKeysync(base string, args []string) {
 	}
 }
 
+// diskStatPath — какой путь мерить для «свободного места».
+// На Android/Termux «/» — это системный rootfs (~0.8 ГБ, всегда 0 свободно),
+// а домашний раздел живёт в /data. Поэтому меряем $HOME, иначе совет
+// срабатывает вечно и показывает «0 ГБ свободно из 0 ГБ».
+func diskStatPath() string {
+	if runtime.GOOS == "android" {
+		if h, err := os.UserHomeDir(); err == nil && h != "" && h != "/" {
+			return h
+		}
+		if _, err := os.Stat("/data/data/com.termux/files/home"); err == nil {
+			return "/data/data/com.termux/files/home"
+		}
+	}
+	return "/"
+}
+
+// humanBytes — компактный размер для сообщений (0 ГБ из 0 ГБ недопустимо).
+func humanBytes(b uint64) string {
+	const gb = uint64(1) << 30
+	const mb = uint64(1) << 20
+	switch {
+	case b >= gb:
+		return fmt.Sprintf("%.1f ГБ", float64(b)/float64(gb))
+	case b >= mb:
+		return fmt.Sprintf("%.0f МБ", float64(b)/float64(mb))
+	default:
+		return fmt.Sprintf("%d КБ", b>>10)
+	}
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // --- disk advice (овнер, интерактив, раз в час) ---
-// При интерактивном запуске от овнера, если у корня мало свободного места
-// (<3 ГБ или занято >85%), показывает топ тяжёлых файлов/деревьев и предлагает
-// безопасную чистку (кэши менеджеров пакетов, go-кэши, git gc, логи, tmp).
-// Ничего не удаляет без явного подтверждения; для cron/скриптов (не tty) — молчание.
+// При интерактивном запуске от овнера, если на разделе с $HOME мало свободного
+// места (<3 ГБ или занято >85%), показывает топ тяжёлых файлов/деревьев и
+// предлагает безопасную чистку (кэши менеджеров пакетов, go-кэши, git gc, логи,
+// tmp). Ничего не удаляет без явного подтверждения; для cron/скриптов (не tty) —
+// молчание.
 func ownerDiskAdvice(ar *authResp) {
 	if ar == nil || ar.Role != "owner" {
 		return
@@ -2327,19 +2362,25 @@ func ownerDiskAdvice(ar *authResp) {
 			return
 		}
 	}
-	total, avail, ok := fsFreeAt("/")
+	root := diskStatPath()
+	total, avail, ok := fsFreeAt(root)
 	if !ok {
 		return
 	}
 	if total == 0 {
-		return // не fs (напр. Termux /) — измерение бессмысленно, молчим
+		return // не fs — измерение бессмысленно, молчим
 	}
 	if avail > 3<<30 && avail*4 > total {
 		return // >25% свободно — тишина
 	}
 	_ = os.WriteFile(stamp, []byte(strconv.FormatInt(time.Now().Unix(), 10)), 0o600)
-	fmt.Fprintf(os.Stderr, "\nrsh: мало места: %d ГБ свободно из %d ГБ (топ тяжёлого):\n", avail>>30, total>>30)
-	out, err := exec.Command("/bin/sh", "-c", "du -xk / 2>/dev/null | sort -n | tail -12; echo '--- файлы >100М ---'; find / -xdev -type f -size +100M 2>/dev/null | xargs -r du -h 2>/dev/null | sort -h | tail -12").CombinedOutput()
+	fmt.Fprintf(os.Stderr, "\nrsh: мало места на %s: %s свободно из %s (топ тяжёлого):\n",
+		root, humanBytes(avail), humanBytes(total))
+	q := shellQuote(root)
+	topCmd := "du -xk " + q + " 2>/dev/null | sort -n | tail -12; " +
+		"echo '--- файлы >100М ---'; " +
+		"find " + q + " -xdev -type f -size +100M 2>/dev/null | xargs -r du -h 2>/dev/null | sort -h | tail -12"
+	out, err := exec.Command("/bin/sh", "-c", topCmd).CombinedOutput()
 	fmt.Fprintf(os.Stderr, "%s\n", out)
 	_ = err
 	fmt.Fprint(os.Stderr, "прогнать безопасную чистку (кэши, git gc, логи, tmp)? [y/N] ")
@@ -2348,24 +2389,42 @@ func ownerDiskAdvice(ar *authResp) {
 	if n == 0 || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(ans)), "y") {
 		return
 	}
-	before := avail >> 30
-	script := `set -u
+	before := avail
+	script := ownerCleanScript(root)
+	cleanOut, cerr := exec.Command("/bin/sh", "-c", script).CombinedOutput()
+	_ = cerr
+	_, after, ok2 := fsFreeAt(root)
+	if !ok2 {
+		after = 0
+	}
+	fmt.Fprintf(os.Stderr, "чистка: %s=> свободно было %s, стало %s\n",
+		strings.TrimSpace(string(cleanOut)), humanBytes(before), humanBytes(after))
+}
+
+// ownerCleanScript — безопасная чистка. На Termux/Android чистим кэши в $HOME
+// (системные /var/log,/tmp там отсутствуют или чужие), на остальных unix —
+// пакетные кэши, логи и tmp.
+func ownerCleanScript(root string) string {
+	q := shellQuote(root)
+	if runtime.GOOS == "android" {
+		return `set -u
+export HOME=` + q + `
+apt-get clean 2>/dev/null || pkg clean 2>/dev/null || true
+[ -x "$HOME/bin/zenoku-cache-clean.sh" ] && bash "$HOME/bin/zenoku-cache-clean.sh" 2>&1
+command -v go >/dev/null && go clean -cache -testcache 2>/dev/null || true
+find "$HOME" -maxdepth 5 -name .git -type d 2>/dev/null | while read -r g; do git -C "${g%.git}" gc --quiet 2>/dev/null; done
+rm -rf "$HOME/.cache/opencode/bin" 2>/dev/null || true
+`
+	}
+	return `set -u
 apk cache clean 2>/dev/null || apt-get clean 2>/dev/null || true
 rm -rf /var/cache/apk/APKINDEX.*.tar.gz 2>/dev/null
 command -v go >/dev/null && go clean -cache -modcache -testcache >/dev/null 2>&1
 find /var/log -name "*.gz" -delete 2>/dev/null; find /var/log -name "*.[0-9]" -delete 2>/dev/null
 [ -f /var/log/messages ] && truncate -s 0 /var/log/messages
 find /tmp /var/tmp -mindepth 1 -delete 2>/dev/null
-find $HOME -maxdepth 4 -name .git -type d 2>/dev/null | while read -r g; do git -C "${g%.git}" gc --quiet 2>/dev/null; done
+find ` + q + ` -maxdepth 4 -name .git -type d 2>/dev/null | while read -r g; do git -C "${g%.git}" gc --quiet 2>/dev/null; done
 `
-	cleanOut, cerr := exec.Command("/bin/sh", "-c", script).CombinedOutput()
-	_ = cerr
-	_, after, ok2 := fsFreeAt("/")
-	if !ok2 {
-		after = 0
-	}
-	_ = after
-	fmt.Fprintf(os.Stderr, "чистка: %s=> свободно было %d ГБ, стало %d ГБ\n", strings.TrimSpace(string(cleanOut)), before, after)
 }
 
 // pcDiskAdvice — совет по месту на ДИСКЕ ПК. Вызывается из `rsh pc on` ПОСЛЕ
@@ -2416,7 +2475,7 @@ func pcDiskAdvice(ar *authResp, base string) {
 		return // >25% свободно — тишина
 	}
 	_ = os.WriteFile(stamp, []byte(strconv.FormatInt(time.Now().Unix(), 10)), 0o600)
-	fmt.Fprintf(os.Stderr, "\nrsh: пк: мало места: %d ГБ свободно из %d ГБ (топ тяжёлого):\n", avail>>30, total>>30)
+	fmt.Fprintf(os.Stderr, "\nrsh: пк: мало места: %s свободно из %s (топ тяжёлого):\n", humanBytes(avail), humanBytes(total))
 	top := runSSH(`du -xk / 2>/dev/null | sort -n | tail -12; echo '--- файлы >100М ---'; find / -xdev -type f -size +100000k 2>/dev/null | xargs -r du -h 2>/dev/null | sort -h | tail -12`)
 	fmt.Fprintf(os.Stderr, "%s\n", top)
 	fmt.Fprint(os.Stderr, "прогнать безопасную чистку на пк (кэши, git gc, логи, tmp)? [y/N] ")
@@ -2425,7 +2484,7 @@ func pcDiskAdvice(ar *authResp, base string) {
 	if n == 0 || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(ans)), "y") {
 		return
 	}
-	before := avail >> 30
+	before := avail
 	out := runSSH(`set -u
 apk cache clean 2>/dev/null || apt-get clean 2>/dev/null || true
 rm -rf /var/cache/apk/APKINDEX.*.tar.gz 2>/dev/null
@@ -2436,7 +2495,7 @@ find /tmp /var/tmp -mindepth 1 -delete 2>/dev/null
 find $HOME -maxdepth 4 -name .git -type d 2>/dev/null | while read -r g; do git -C "${g%.git}" gc --quiet 2>/dev/null; done
 `)
 	after, _ := remoteStat()
-	fmt.Fprintf(os.Stderr, "чистка: %s=> свободно было %d ГБ, стало %d ГБ\n", strings.TrimSpace(string(out)), before, after>>30)
+	fmt.Fprintf(os.Stderr, "чистка: %s=> свободно было %s, стало %s\n", strings.TrimSpace(string(out)), humanBytes(before), humanBytes(after))
 }
 
 // hwidHash — стабильный отпечаток железа (sha256, 16 hex).
