@@ -2413,7 +2413,6 @@ apt-get clean 2>/dev/null || pkg clean 2>/dev/null || true
 [ -x "$HOME/bin/zenoku-cache-clean.sh" ] && bash "$HOME/bin/zenoku-cache-clean.sh" 2>&1
 command -v go >/dev/null && go clean -cache -testcache 2>/dev/null || true
 find "$HOME" -maxdepth 5 -name .git -type d 2>/dev/null | while read -r g; do git -C "${g%.git}" gc --quiet 2>/dev/null; done
-rm -rf "$HOME/.cache/opencode/bin" 2>/dev/null || true
 `
 	}
 	return `set -u
