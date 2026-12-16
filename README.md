@@ -34,6 +34,13 @@ rsh register    # создать аккаунт (нужно одобрение �
 
 После входа проверь доступ: `rsh phone hostname` (или `rsh vps hostname`).
 
+### Если `rsh login` написал `role: , hosts:`, а `rsh` — `access denied: role ""`
+
+1. Это старый бинарь: auth-сервер отвечает `need_2fa`, а старые версии не умеют 2FA и видят пустой role. Проверь `type -a rsh` и обнови:
+   `curl -fsSL https://raw.githubusercontent.com/Zenoku-Dev/rsh/main/install.sh | sh`, затем `hash -r` (или новый терминал).
+2. Для аккаунтов с 2FA (и для admin/owner) при первом входе на устройстве rsh спросит код из Google Authenticator (или recovery-код); в скриптах — `RSH_TOTP=<код>`. После успешного кода выдаётся `~/.rsh/.device_token`, дальше вход без кода.
+3. SSH-доступ даёт capability `ssh` (например `rsh admin add --caps console,ssh ...`), а не только роль admin/owner.
+
 ## Сборка
 
 ```sh

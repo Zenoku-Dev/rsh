@@ -64,4 +64,20 @@ if [ -f "$DEST" ]; then
 fi
 install -m 755 "$TMP" "$DEST"
 echo "rsh: установлен $DEST ($BANNER)"
+
+# Другой rsh в PATH (обычно старый бинарь из $PREFIX/bin): в уже открытом
+# терминале shell помнит его в hash-кэше и продолжает запускать старое.
+OTHER=""
+OLDIFS=$IFS; IFS=:
+for d in $PATH; do
+  [ -n "$d" ] || d=.
+  [ "$d/rsh$EXT" = "$DEST" ] && continue
+  if [ -x "$d/rsh$EXT" ]; then OTHER="$OTHER $d/rsh$EXT"; fi
+done
+IFS=$OLDIFS
+if [ -n "$OTHER" ]; then
+  echo "rsh: внимание — в PATH есть другой rsh:$OTHER" >&2
+  echo "rsh: в текущем терминале выполни 'hash -r' (или открой новый), иначе запустится старый бинарь." >&2
+fi
 echo "rsh: положи ~/.rsh/{id,id.pub,config.json,.device_token} (или скопируй с dev), затем: rsh vps hostname"
+echo "rsh: если аккаунт требует 2FA, rsh спросит код (в скриптах: RSH_TOTP=<код>); в старом терминале сначала: hash -r"

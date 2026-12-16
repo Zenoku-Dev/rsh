@@ -79,6 +79,7 @@ type authResp struct {
 	Token string   `json:"token"`
 	Role  string   `json:"role"`
 	Hosts []string `json:"hosts"`
+	Caps  []string `json:"caps"`
 	Exp   int64    `json:"exp"`
 	// 2fa
 	Need2FA      bool   `json:"need_2fa"`
@@ -413,6 +414,9 @@ func authenticate() (*authResp, error) {
 					return nil, fmt.Errorf("2FA: код не принят (секрет на сервере мог быть удалён — enroll заново с доверенного устройства)")
 				}
 			}
+			if strings.TrimSpace(ar.Token) == "" {
+				return nil, fmt.Errorf("auth: сервер вернул пустой токен (возможно, требуется 2FA/привязка устройства)")
+			}
 			if ar.TwoFAWarning != "" {
 				fmt.Fprintf(os.Stderr, "[WARN] %s\n", ar.TwoFAWarning)
 			}
@@ -668,6 +672,41 @@ func cmdLoginFlow(reg bool) {
 
 func isPrivileged(role string) bool {
 	return role == "admin" || role == "owner"
+}
+
+func hasCap(caps []string, want string) bool {
+	for _, c := range caps {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
+// canSSH: auth-сервер пускает в SSH по capability "ssh", а не по role
+// (role=user с caps=ssh — валидный ssh-ключ). Для старых серверов, которые
+// не возвращают поле caps (nil), сохраняем прежнюю проверку по role.
+func canSSH(ar *authResp) bool {
+	if ar == nil {
+		return false
+	}
+	if hasCap(ar.Caps, "ssh") {
+		return true
+	}
+	if ar.Caps == nil {
+		return isPrivileged(ar.Role)
+	}
+	return false
+}
+
+func sshDeniedMsg(ar *authResp) string {
+	if ar == nil {
+		return "access denied: no auth response"
+	}
+	if ar.Role == "" && len(ar.Caps) == 0 {
+		return "access denied: auth-сервер не выдал роль/caps — вероятно, запущен старый rsh (выполни `hash -r` или переустанови)"
+	}
+	return fmt.Sprintf("access denied: role %q, caps [%s] cannot open SSH sessions (нужен caps ssh)", ar.Role, strings.Join(ar.Caps, ","))
 }
 
 func getJWT(base, needRole string) (string, error) {
@@ -1065,8 +1104,8 @@ func connect(base, target string, remoteCmd string) {
 		fmt.Fprintf(os.Stderr, "auth: %v\n", err)
 		os.Exit(1)
 	}
-	if !isPrivileged(ar.Role) {
-		fmt.Fprintf(os.Stderr, "access denied: role %q cannot open SSH sessions\n", ar.Role)
+	if !canSSH(ar) {
+		fmt.Fprintln(os.Stderr, sshDeniedMsg(ar))
 		os.Exit(1)
 	}
 
@@ -1189,15 +1228,15 @@ func sshArgv(base, target, remoteCmd string, extraOpts ...string) (string, []str
 	if err != nil {
 		return "", nil, fmt.Errorf("auth: %v", err)
 	}
-	if !isPrivileged(ar.Role) {
-		return "", nil, fmt.Errorf("access denied: role %q cannot open SSH sessions", ar.Role)
+	if !canSSH(ar) {
+		return "", nil, errors.New(sshDeniedMsg(ar))
 	}
 	return sshArgvAuthed(ar, base, target, remoteCmd, extraOpts...)
 }
 
 func sshArgvAuthed(ar *authResp, base, target, remoteCmd string, extraOpts ...string) (string, []string, error) {
-	if !isPrivileged(ar.Role) {
-		return "", nil, fmt.Errorf("access denied: role %q cannot open SSH sessions", ar.Role)
+	if !canSSH(ar) {
+		return "", nil, errors.New(sshDeniedMsg(ar))
 	}
 	host := target
 	found := false
